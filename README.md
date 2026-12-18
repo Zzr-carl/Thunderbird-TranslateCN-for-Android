@@ -63,12 +63,6 @@ Release 包：
 
 需要 JDK 21 和 Android SDK。
 
-## 自动构建（GitHub Actions）
-
-`.github/workflows/build-release.yml`：在 Actions 页手动运行（填版本号和 versionCode），或推送 `v*` 标签（标签须与 `overlay/app-thunderbird/build.gradle.kts` 里写死的 versionName 一致），即自动拉上游基线、套 overlay、编译签名并发布 Release。
-
-签名需要仓库 Secrets（Settings → Secrets and variables → Actions）：`TT_KEYSTORE_BASE64`（keystore 文件的 base64）、`TT_KEYSTORE_PASSWORD`、`TT_KEY_ALIAS`、`TT_KEY_PASSWORD`。密钥不进仓库。
-
 ## 许可
 
 沿用上游 Thunderbird Android / K-9 Mail 的许可证，见上游 `LICENSE`（Apache License 2.0）。
