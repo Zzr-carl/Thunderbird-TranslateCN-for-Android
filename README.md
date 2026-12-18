@@ -24,15 +24,15 @@
 
 翻译前（原文）：
 
-![翻译前的邮件原文](docs/screenshots/before-translation.jpg)
+<img src="docs/screenshots/before-translation.jpg" alt="翻译前的邮件原文" width="280">
 
 按段落翻译后：
 
-![按段落插在原文下面的译文](docs/screenshots/after-translation.jpg)
+<img src="docs/screenshots/after-translation.jpg" alt="按段落插在原文下面的译文" width="280">
 
 翻译设置页：
 
-![翻译设置页](docs/screenshots/settings.jpg)
+<img src="docs/screenshots/settings.jpg" alt="翻译设置页" width="280">
 
 ## 构建
 
