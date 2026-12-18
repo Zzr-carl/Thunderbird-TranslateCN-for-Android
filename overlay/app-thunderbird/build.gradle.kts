@@ -17,8 +17,14 @@ android {
         applicationId = "net.zzr.thunderbird.translate"
         testApplicationId = "net.zzr.thunderbird.translate.tests"
 
-        versionCode = 5
-        versionName = "28.1"
+        // CI 可用 -Ptt.versionName / -Ptt.versionCode 覆盖；不传时用下面写死的值
+        versionCode = providers.gradleProperty("tt.versionCode")
+            .map(String::toInt)
+            .orElse(5)
+            .get()
+        versionName = providers.gradleProperty("tt.versionName")
+            .orElse("28.1")
+            .get()
 
         buildConfigField("String", "CLIENT_INFO_APP_NAME", "\"Thunderbird Translate for Android\"")
     }
