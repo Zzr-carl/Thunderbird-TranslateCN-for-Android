@@ -20,6 +20,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import java.util.UUID
@@ -46,6 +47,7 @@ import net.zzr.thunderbird.translate.api.PrimaryEngineChoice
 import net.zzr.thunderbird.translate.internal.TranslationManager
 import net.zzr.thunderbird.translate.settings.TranslationSettingsStore
 import net.zzr.thunderbird.translate.settings.TranslationSettingsStore.StoredEngine
+import net.zzr.thunderbird.translate.update.UpdateChecker
 import org.koin.android.ext.android.inject
 
 class TranslationSettingsActivity : ComponentActivity() {
@@ -285,6 +287,19 @@ private fun TranslationSettingsScreen(
                 )
             }
         }
+
+        DividerHorizontal()
+        TextTitleSmall(text = stringResource(R.string.tt_update_title))
+        val context = LocalContext.current
+        TextBodySmall(
+            text = stringResource(R.string.tt_update_current, UpdateChecker.currentVersion(context)),
+        )
+        ButtonOutlined(
+            text = stringResource(R.string.tt_update_check),
+            onClick = {
+                (context as? android.app.Activity)?.let { UpdateChecker.check(it, manual = true) }
+            },
+        )
     }
 }
 

@@ -18,6 +18,7 @@ dependencies {
     implementation(libs.jetbrains.compose.material3)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.preference)
+    implementation(libs.androidx.core.ktx)
     implementation(libs.okhttp)
     implementation(libs.jsoup)
     implementation(libs.kotlinx.coroutines.android)
