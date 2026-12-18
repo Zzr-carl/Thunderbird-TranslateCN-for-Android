@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="tt_translate_menu">翻译成中文</string>
+    <string name="tt_pill_loading">正在翻译…（点击取消）</string>
+    <string name="tt_pill_consent">翻译前需确认隐私说明，点此查看</string>
+    <string name="tt_pill_needs_configuration">翻译未配置，点此打开设置</string>
+    <string name="tt_pill_failed">翻译失败，点击重试</string>
+    <string name="tt_pill_translated_expand">已翻译 · 展开译文</string>
+    <string name="tt_pill_translated_collapse">已翻译 · 收起译文</string>
     <string name="tt_settings_title">邮件翻译</string>
     <string name="tt_privacy_title">隐私说明</string>
     <string name="tt_privacy_body">翻译会把邮件正文发送到你选择的第三方翻译服务。请确认你信任该服务商，并遵守其隐私政策。首次向某个服务商发送正文前会提示一次。</string>

@@ -107,6 +107,7 @@ import net.zzr.thunderbird.translate.ui.TranslationSettingsActivity
 import kotlinx.coroutines.Job
 import net.zzr.thunderbird.translate.api.EngineConfig
 import net.zzr.thunderbird.translate.ui.TranslationPanel
+import net.zzr.thunderbird.translate.ui.TranslationPillButton
 import net.zzr.thunderbird.translate.ui.TranslationPanelState
 import net.zzr.thunderbird.translate.ui.TranslationPanelStatus
 import net.zzr.thunderbird.translate.internal.InlineTranslationHtml
@@ -313,6 +314,45 @@ class MessageViewFragment :
         messageTopView.setOnDownloadButtonClickListener {
             onDownloadButtonClicked()
         }
+
+        bindTranslationPill(messageTopView)
+    }
+
+    /**
+     * Thunderbird Translate: pill button under the recipient line. Primary entry
+     * point for translation; mirrors the panel state so "正在翻译…" is visible
+     * without scrolling to the bottom panel.
+     */
+    private fun bindTranslationPill(messageTopView: MessageTopView) {
+        val pill = messageTopView.findViewById<ComposeView>(R.id.translation_pill) ?: return
+        pill.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+        pill.setContent {
+            themeProvider.WithTheme {
+                val state by translationPanelState.collectAsState()
+                TranslationPillButton(
+                    state = state,
+                    onTranslate = { onTranslateToChinese() },
+                    onCancel = { cancelTranslation() },
+                    onRetry = {
+                        bindTranslationPanel()
+                        startTranslationWithConsent(forceRefresh = true)
+                    },
+                    onToggleCollapse = {
+                        translationPanelState.update { it.copy(collapsed = !it.collapsed) }
+                        applyInlineTranslationDisplay()
+                    },
+                    onOpenSettings = {
+                        startActivity(Intent(requireActivity(), TranslationSettingsActivity::class.java))
+                    },
+                    onShowPanel = { scrollToTranslationPanel() },
+                )
+            }
+        }
+    }
+
+    private fun scrollToTranslationPanel() {
+        val scrollView = view?.findViewById<android.widget.ScrollView>(R.id.message_scrollview) ?: return
+        scrollView.post { scrollView.fullScroll(android.view.View.FOCUS_DOWN) }
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {

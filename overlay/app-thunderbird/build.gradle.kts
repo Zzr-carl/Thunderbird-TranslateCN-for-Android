@@ -17,8 +17,8 @@ android {
         applicationId = "net.zzr.thunderbird.translate"
         testApplicationId = "net.zzr.thunderbird.translate.tests"
 
-        versionCode = 4
-        versionName = "28.0"
+        versionCode = 5
+        versionName = "28.1"
 
         buildConfigField("String", "CLIENT_INFO_APP_NAME", "\"Thunderbird Translate for Android\"")
     }
