@@ -1,0 +1,2 @@
+# Thunderbird-TranslateCN-for-Android
+基于Thunderbird官方APP开发的可添加翻译API的版本，只能翻译成中文
