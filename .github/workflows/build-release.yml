@@ -1,0 +1,170 @@
+name: Build and release
+
+# 手动触发（填版本号）或推送 v* 标签时，自动编译签名并发布 Release。
+# 不跑 PR 代码；签名密钥只从仓库 Secrets 读取，绝不写进仓库。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（versionName），如 28.2"
+        required: true
+        type: string
+      version_code:
+        description: "versionCode（整数，每次发布递增），如 6"
+        required: true
+        type: string
+      baseline:
+        description: "上游基线 commit（留空则用仓库 BASELINE 文件）"
+        required: false
+        type: string
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout release repo
+        uses: actions/checkout@v4
+
+      - name: Resolve version and baseline
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+          INPUT_BASELINE: ${{ inputs.baseline }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            # 标签触发时版本号必须与 overlay 里写死的一致，避免标签与 APK 版本对不上
+            FILE_VERSION=$(grep -oP 'orElse\("\K[^"]+' overlay/app-thunderbird/build.gradle.kts | head -1)
+            FILE_CODE=$(grep -oP 'tt\.versionCode"\)\s*\.map\(String::toInt\)\s*\.orElse\(\K[0-9]+' overlay/app-thunderbird/build.gradle.kts | head -1 || true)
+            if [ -z "${FILE_CODE}" ]; then
+              FILE_CODE=$(grep -A2 'tt.versionCode' overlay/app-thunderbird/build.gradle.kts | grep -oP 'orElse\(\K[0-9]+' | head -1)
+            fi
+            if [ "${VERSION}" != "${FILE_VERSION}" ]; then
+              echo "::error::标签 v${VERSION} 与 overlay/app-thunderbird/build.gradle.kts 里的 versionName ${FILE_VERSION} 不一致。先改版本号再打标签，或改用手动触发填版本号。"
+              exit 1
+            fi
+            VERSION_CODE="${FILE_CODE}"
+          else
+            VERSION="${INPUT_VERSION}"
+            VERSION_CODE="${INPUT_VERSION_CODE}"
+          fi
+          BASELINE="${INPUT_BASELINE}"
+          if [ -z "${BASELINE}" ]; then
+            BASELINE=$(sed -n 's/^BASELINE=//p' BASELINE | tr -d '[:space:]')
+          fi
+          if [ -z "${BASELINE}" ]; then
+            echo "::error::没有上游基线：请填写 baseline 输入，或检查仓库 BASELINE 文件。"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "version_code=${VERSION_CODE}" >> "${GITHUB_OUTPUT}"
+          echo "baseline=${BASELINE}" >> "${GITHUB_OUTPUT}"
+          echo "tag=v${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "Building version ${VERSION} (code ${VERSION_CODE}) on upstream baseline ${BASELINE}"
+
+      - name: Clone upstream and apply overlay
+        env:
+          BASELINE: ${{ steps.meta.outputs.baseline }}
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none https://github.com/thunderbird/thunderbird-android.git src
+          cd src
+          git fetch --depth 1 origin "${BASELINE}"
+          git checkout "${BASELINE}"
+          rsync -a "${GITHUB_WORKSPACE}/overlay/" ./
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Android SDK platform 37
+        run: |
+          set -euo pipefail
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37" "build-tools;37.0.0"
+
+      - name: Write signing config from Secrets
+        env:
+          TT_KEYSTORE_BASE64: ${{ secrets.TT_KEYSTORE_BASE64 }}
+          TT_KEYSTORE_PASSWORD: ${{ secrets.TT_KEYSTORE_PASSWORD }}
+          TT_KEY_ALIAS: ${{ secrets.TT_KEY_ALIAS }}
+          TT_KEY_PASSWORD: ${{ secrets.TT_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in TT_KEYSTORE_BASE64 TT_KEYSTORE_PASSWORD TT_KEY_ALIAS TT_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::缺少 Secret ${name}。请在仓库 Settings → Secrets and variables → Actions 里新建。"
+              exit 1
+            fi
+          done
+          mkdir -p src/.signing
+          printf '%s' "${TT_KEYSTORE_BASE64}" | base64 -d > src/.signing/tt-release.jks
+          {
+            echo "tb.release.storeFile=.signing/tt-release.jks"
+            echo "tb.release.storePassword=${TT_KEYSTORE_PASSWORD}"
+            echo "tb.release.keyAlias=${TT_KEY_ALIAS}"
+            echo "tb.release.keyPassword=${TT_KEY_PASSWORD}"
+          } > src/.signing/tb.release.signing.properties
+          chmod 600 src/.signing/tt-release.jks src/.signing/tb.release.signing.properties
+
+      - name: Build signed release APK
+        working-directory: src
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          ./gradlew :app-thunderbird:assembleFossRelease \
+            -Ptb.useUploadKey=false \
+            -Ptt.versionName="${VERSION}" \
+            -Ptt.versionCode="${VERSION_CODE}"
+
+      - name: Verify APK signature and rename
+        id: apk
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          APK=$(find src/app-thunderbird/build/outputs/apk -name '*.apk' | head -1)
+          if [ -z "${APK}" ]; then
+            echo "::error::没有找到编译产物 APK。"
+            exit 1
+          fi
+          APKSIGNER=$(ls "${ANDROID_HOME}"/build-tools/*/apksigner | sort -V | tail -1)
+          "${APKSIGNER}" verify --print-certs "${APK}"
+          mkdir -p dist
+          cp "${APK}" "dist/thunderbird-translate-v${VERSION}.apk"
+          ls -l dist/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: v${{ steps.meta.outputs.version }}
+          body: |
+            ## 本次改动
+
+            基于上游基线 `${{ steps.meta.outputs.baseline }}` 自动编译签名。
+
+            - 包名 `net.zzr.thunderbird.translate`，versionName ${{ steps.meta.outputs.version }}（versionCode ${{ steps.meta.outputs.version_code }}）
+            - 与旧版同一签名，可直接覆盖安装
+          files: dist/thunderbird-translate-v${{ steps.meta.outputs.version }}.apk
