@@ -1,18 +1,31 @@
 name: Build and release
 
-# 手动触发（填版本号）或推送 v* 标签时，自动编译签名并发布 Release。
+# 三种触发：
+# 1. 定时（每天北京时间 12:17，fork 11:17 同步之后一小时）：查官方 main 最新 commit，
+#    与仓库 BASELINE 相同就跳过（不发空版），不同就自动换基线、版本号递增、构建发版，
+#    成功后把 BASELINE 更新回 main。
+# 2. 手动触发：填版本号则行为与原来一致；版本号留空则走与定时完全相同的自动逻辑
+#    （查官方最新 vs BASELINE，相同跳过、不同自动递增构建发版并回写 BASELINE），
+#    可用于立刻手动验证全自动流程，不必等定时。
+# 3. 推送 v* 标签：版本号须与 overlay 写死的一致。
 # 不跑 PR 代码；签名密钥只从仓库 Secrets 读取，绝不写进仓库。
+# 只动本仓库，绝不往官方仓库推任何东西。
 on:
+  schedule:
+    # 每天 04:17 UTC，即北京时间 12:17
+    - cron: "17 4 * * *"
   workflow_dispatch:
     inputs:
       version:
-        description: "版本号（versionName），如 28.2"
-        required: true
+        description: "版本号（versionName），如 28.2；留空走全自动逻辑"
+        required: false
         type: string
+        default: ""
       version_code:
-        description: "versionCode（整数，每次发布递增），如 6"
-        required: true
+        description: "versionCode（整数，每次发布递增），如 6；版本号留空时不用填"
+        required: false
         type: string
+        default: ""
       baseline:
         description: "上游基线 commit（留空则用仓库 BASELINE 文件）"
         required: false
@@ -43,40 +56,96 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_VERSION_CODE: ${{ inputs.version_code }}
           INPUT_BASELINE: ${{ inputs.baseline }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "push" ]; then
+          EVENT="${{ github.event_name }}"
+          SKIP="false"
+          AUTO="false"
+          CURRENT_BASELINE=$(sed -n 's/^BASELINE=//p' BASELINE | tr -d '[:space:]')
+
+          # overlay 里写死的版本号（兜底用）
+          FILE_VERSION=$(grep -oP 'orElse\("\K[^"]+' overlay/app-thunderbird/build.gradle.kts | head -1)
+          FILE_CODE=$(grep -A2 'tt.versionCode' overlay/app-thunderbird/build.gradle.kts | grep -oP 'orElse\(\K[0-9]+' | head -1)
+
+          # 定时触发，或手动触发且版本号留空，都走全自动逻辑
+          if [ "${EVENT}" = "schedule" ] || { [ "${EVENT}" = "workflow_dispatch" ] && [ -z "${INPUT_VERSION}" ]; }; then
+            AUTO="true"
+            # 查官方 main 最新 commit（只读拉取，不往官方推任何东西）
+            LATEST=$(git ls-remote https://github.com/thunderbird/thunderbird-android.git refs/heads/main | cut -f1)
+            if [ -z "${LATEST}" ]; then
+              echo "::error::查不到官方 main 最新 commit。"
+              exit 1
+            fi
+            echo "官方 main 最新: ${LATEST}"
+            echo "仓库 BASELINE: ${CURRENT_BASELINE}"
+            if [ "${LATEST}" = "${CURRENT_BASELINE}" ]; then
+              echo "官方没有新提交，跳过构建，不发空版。"
+              SKIP="true"
+              VERSION="${FILE_VERSION}"
+              VERSION_CODE="${FILE_CODE}"
+              BASELINE="${CURRENT_BASELINE}"
+            else
+              BASELINE="${LATEST}"
+              # 版本号自动递增：读最新 Release 标签（如 v28.2 → 28.3），读不到用 overlay 写死的
+              LATEST_TAG=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+                "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest" \
+                | grep -oP '"tag_name":\s*"\K[^"]+' | head -1 || true)
+              PREV_VERSION="${LATEST_TAG#v}"
+              if [ -z "${PREV_VERSION}" ]; then
+                PREV_VERSION="${FILE_VERSION}"
+              fi
+              VERSION=$(echo "${PREV_VERSION}" | awk -F. 'BEGIN{OFS="."} {$NF=$NF+1; print}')
+              # versionCode：优先读 BASELINE 文件记录的上次值，其次最新 Release 说明里的 versionCode，
+              # 都没有就用 overlay 写死的；在此基础上 +1
+              PREV_CODE=$(sed -n 's/^VERSION_CODE=//p' BASELINE | tr -d '[:space:]')
+              if [ -z "${PREV_CODE}" ]; then
+                PREV_CODE=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+                  "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest" \
+                  | grep -oP 'versionCode \K[0-9]+' | head -1 || true)
+              fi
+              if [ -z "${PREV_CODE}" ]; then
+                PREV_CODE="${FILE_CODE}"
+              fi
+              VERSION_CODE=$((PREV_CODE + 1))
+              echo "自动模式：新基线 ${BASELINE}，版本 ${PREV_VERSION} → ${VERSION}，versionCode ${PREV_CODE} → ${VERSION_CODE}"
+            fi
+          elif [ "${EVENT}" = "push" ]; then
             VERSION="${GITHUB_REF_NAME#v}"
             # 标签触发时版本号必须与 overlay 里写死的一致，避免标签与 APK 版本对不上
-            FILE_VERSION=$(grep -oP 'orElse\("\K[^"]+' overlay/app-thunderbird/build.gradle.kts | head -1)
-            FILE_CODE=$(grep -oP 'tt\.versionCode"\)\s*\.map\(String::toInt\)\s*\.orElse\(\K[0-9]+' overlay/app-thunderbird/build.gradle.kts | head -1 || true)
-            if [ -z "${FILE_CODE}" ]; then
-              FILE_CODE=$(grep -A2 'tt.versionCode' overlay/app-thunderbird/build.gradle.kts | grep -oP 'orElse\(\K[0-9]+' | head -1)
-            fi
             if [ "${VERSION}" != "${FILE_VERSION}" ]; then
               echo "::error::标签 v${VERSION} 与 overlay/app-thunderbird/build.gradle.kts 里的 versionName ${FILE_VERSION} 不一致。先改版本号再打标签，或改用手动触发填版本号。"
               exit 1
             fi
             VERSION_CODE="${FILE_CODE}"
+            BASELINE="${CURRENT_BASELINE}"
           else
             VERSION="${INPUT_VERSION}"
             VERSION_CODE="${INPUT_VERSION_CODE}"
+            if [ -z "${VERSION_CODE}" ]; then
+              echo "::error::手动填了版本号时 version_code 也要填；想走全自动就把版本号也留空。"
+              exit 1
+            fi
+            BASELINE="${INPUT_BASELINE}"
+            if [ -z "${BASELINE}" ]; then
+              BASELINE="${CURRENT_BASELINE}"
+            fi
           fi
-          BASELINE="${INPUT_BASELINE}"
-          if [ -z "${BASELINE}" ]; then
-            BASELINE=$(sed -n 's/^BASELINE=//p' BASELINE | tr -d '[:space:]')
-          fi
+
           if [ -z "${BASELINE}" ]; then
             echo "::error::没有上游基线：请填写 baseline 输入，或检查仓库 BASELINE 文件。"
             exit 1
           fi
+          echo "skip=${SKIP}" >> "${GITHUB_OUTPUT}"
+          echo "auto=${AUTO}" >> "${GITHUB_OUTPUT}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
           echo "version_code=${VERSION_CODE}" >> "${GITHUB_OUTPUT}"
           echo "baseline=${BASELINE}" >> "${GITHUB_OUTPUT}"
           echo "tag=v${VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "Building version ${VERSION} (code ${VERSION_CODE}) on upstream baseline ${BASELINE}"
+          echo "Building version ${VERSION} (code ${VERSION_CODE}) on upstream baseline ${BASELINE} (skip=${SKIP})"
 
       - name: Clone upstream and apply overlay
+        if: steps.meta.outputs.skip != 'true'
         env:
           BASELINE: ${{ steps.meta.outputs.baseline }}
         run: |
@@ -88,21 +157,25 @@ jobs:
           rsync -a "${GITHUB_WORKSPACE}/overlay/" ./
 
       - name: Set up JDK 21
+        if: steps.meta.outputs.skip != 'true'
         uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Set up Gradle cache
+        if: steps.meta.outputs.skip != 'true'
         uses: gradle/actions/setup-gradle@v6
 
       - name: Install Android SDK platform 37
+        if: steps.meta.outputs.skip != 'true'
         run: |
           set -euo pipefail
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;37.0.0"
 
       - name: Write signing config from Secrets
+        if: steps.meta.outputs.skip != 'true'
         env:
           TT_KEYSTORE_BASE64: ${{ secrets.TT_KEYSTORE_BASE64 }}
           TT_KEYSTORE_PASSWORD: ${{ secrets.TT_KEYSTORE_PASSWORD }}
@@ -127,6 +200,7 @@ jobs:
           chmod 600 src/.signing/tt-release.jks src/.signing/tb.release.signing.properties
 
       - name: Build signed release APK
+        if: steps.meta.outputs.skip != 'true'
         working-directory: src
         env:
           VERSION: ${{ steps.meta.outputs.version }}
@@ -139,6 +213,7 @@ jobs:
             -Ptt.versionCode="${VERSION_CODE}"
 
       - name: Verify APK signature and rename
+        if: steps.meta.outputs.skip != 'true'
         id: apk
         env:
           VERSION: ${{ steps.meta.outputs.version }}
@@ -156,6 +231,7 @@ jobs:
           ls -l dist/
 
       - name: Create GitHub Release
+        if: steps.meta.outputs.skip != 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
@@ -168,3 +244,29 @@ jobs:
             - 包名 `net.zzr.thunderbird.translate`，versionName ${{ steps.meta.outputs.version }}（versionCode ${{ steps.meta.outputs.version_code }}）
             - 与旧版同一签名，可直接覆盖安装
           files: dist/thunderbird-translate-v${{ steps.meta.outputs.version }}.apk
+
+      # 只有自动模式且前面全部成功（构建+发版）才走到这里更新 BASELINE；
+      # overlay/编译失败时本步不会执行，BASELINE 保持旧值，下次定时会重试。
+      # 提交只推本仓库 main；schedule 触发不会因 push 重跑，无死循环，[skip ci] 再兜底。
+      - name: Update BASELINE after successful auto release
+        if: steps.meta.outputs.skip != 'true' && steps.meta.outputs.auto == 'true'
+        env:
+          BASELINE: ${{ steps.meta.outputs.baseline }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          {
+            echo "BASELINE=${BASELINE}"
+            echo "VERSION_CODE=${VERSION_CODE}"
+          } > BASELINE
+          git add BASELINE
+          if git diff --cached --quiet; then
+            echo "BASELINE 无变化，不提交。"
+            exit 0
+          fi
+          git commit -m "chore: update baseline to ${BASELINE} for v${VERSION} [skip ci]"
+          git pull --rebase origin main
+          git push origin main
