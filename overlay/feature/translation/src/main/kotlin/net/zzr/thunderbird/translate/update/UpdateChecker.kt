@@ -16,6 +16,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import net.zzr.thunderbird.translate.R
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -28,12 +29,25 @@ import okhttp3.Request
 object UpdateChecker {
     private const val LATEST_RELEASE_URL =
         "https://api.github.com/repos/Zzr-carl/Thunderbird-TranslateCN-for-Android/releases/latest"
+    private const val LATEST_RELEASE_PAGE_URL =
+        "https://github.com/Zzr-carl/Thunderbird-TranslateCN-for-Android/releases/latest"
+    private const val RELEASE_DOWNLOAD_BASE_URL =
+        "https://github.com/Zzr-carl/Thunderbird-TranslateCN-for-Android/releases/download"
     private const val PREFS = "tt_update_check"
     private const val KEY_LAST_CHECK = "last_check_ms"
     private const val THROTTLE_MS = 24L * 60 * 60 * 1000
 
     private val executor = Executors.newSingleThreadExecutor()
-    private val client = OkHttpClient()
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    /** Same timeouts, but leaves redirects unfollowed so the Location header can be read. */
+    private val noRedirectClient = client.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
 
     data class ReleaseInfo(val version: String, val apkUrl: String)
 
@@ -63,6 +77,54 @@ object UpdateChecker {
         return ReleaseInfo(version = tag.removePrefix("v"), apkUrl = apkUrl)
     }
 
+    /** APK download URL for a version, following the release asset naming convention. */
+    internal fun apkUrlForVersion(version: String): String {
+        val v = version.trim().removePrefix("v")
+        return "$RELEASE_DOWNLOAD_BASE_URL/v$v/thunderbird-translate-v$v.apk"
+    }
+
+    /**
+     * Parses the redirect target of the releases/latest page, e.g.
+     * ".../releases/tag/v28.4", into a ReleaseInfo with a constructed APK URL.
+     */
+    internal fun parseReleaseLocation(location: String?): ReleaseInfo? {
+        val tag = location
+            ?.let { Regex("""/releases/tag/([^/?#]+)""").find(it)?.groupValues?.get(1) }
+            ?: return null
+        val version = tag.removePrefix("v")
+        if (version.isBlank()) return null
+        return ReleaseInfo(version = version, apkUrl = apkUrlForVersion(version))
+    }
+
+    /** Primary channel: GitHub REST API. Throws with the HTTP status on failure. */
+    private fun fetchLatestViaApi(): ReleaseInfo {
+        val request = Request.Builder()
+            .url(LATEST_RELEASE_URL)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "Thunderbird-TranslateCN")
+            .build()
+        return client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) error("HTTP ${response.code}")
+            parseRelease(response.body?.string().orEmpty())
+                ?: error("无法解析发布信息")
+        }
+    }
+
+    /**
+     * Fallback channel for networks where api.github.com is unreachable: the
+     * releases/latest page redirects to the newest tag, which is all we need.
+     */
+    private fun fetchLatestViaRedirect(): ReleaseInfo {
+        val request = Request.Builder()
+            .url(LATEST_RELEASE_PAGE_URL)
+            .header("User-Agent", "Thunderbird-TranslateCN")
+            .build()
+        return noRedirectClient.newCall(request).execute().use { response ->
+            parseReleaseLocation(response.header("Location"))
+                ?: error("HTTP ${response.code}，无跳转地址")
+        }
+    }
+
     fun check(activity: Activity, manual: Boolean) {
         val prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
@@ -72,22 +134,29 @@ object UpdateChecker {
             Toast.makeText(activity, R.string.tt_update_checking, Toast.LENGTH_SHORT).show()
         }
         executor.execute {
-            val release = runCatching {
-                val request = Request.Builder()
-                    .url(LATEST_RELEASE_URL)
-                    .header("Accept", "application/vnd.github+json")
-                    .header("User-Agent", "Thunderbird-TranslateCN")
-                    .build()
-                client.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) error("HTTP ${response.code}")
-                    parseRelease(response.body?.string().orEmpty())
+            val result = runCatching { fetchLatestViaApi() }
+                .recoverCatching { apiError ->
+                    try {
+                        fetchLatestViaRedirect()
+                    } catch (fallbackError: Exception) {
+                        // Surface both channels' errors so manual checks are diagnosable.
+                        error(
+                            "API: ${describeError(apiError)}；备用: ${describeError(fallbackError)}",
+                        )
+                    }
                 }
-            }.getOrNull()
+            val release = result.getOrNull()
             activity.runOnUiThread {
                 if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
                 when {
                     release == null -> if (manual) {
-                        Toast.makeText(activity, R.string.tt_update_failed, Toast.LENGTH_LONG).show()
+                        val detail = result.exceptionOrNull()?.let { describeError(it) }
+                        val message = if (detail.isNullOrBlank()) {
+                            activity.getString(R.string.tt_update_failed)
+                        } else {
+                            activity.getString(R.string.tt_update_failed) + "（$detail）"
+                        }
+                        Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
                     }
                     compareVersions(release.version, currentVersion(activity)) > 0 ->
                         showUpdateDialog(activity, release)
@@ -98,6 +167,16 @@ object UpdateChecker {
                     ).show()
                 }
             }
+        }
+    }
+
+    /** Short human-readable error: HTTP status message, else exception type and message. */
+    internal fun describeError(error: Throwable): String {
+        val message = error.message?.takeIf { it.isNotBlank() }
+        return when {
+            message == null -> error.javaClass.simpleName
+            message.startsWith("HTTP ") || message.startsWith("API: ") -> message
+            else -> "${error.javaClass.simpleName}: $message"
         }
     }
 
